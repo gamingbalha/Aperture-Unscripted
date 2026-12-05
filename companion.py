@@ -205,7 +205,7 @@ def ask_llm(system: str, history: list[dict]) -> str:
 class Speaker:
     """Windows' built-in speech synthesizer, kept running in one PowerShell process."""
     def __init__(self):
-        voice = CFG["voice"].get("tts_voice", "")
+        voice = CFG["voice"].get("tts_voice", "").replace("'", "''")  # PowerShell string escape
         script = ("[Console]::InputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Speech;"
                   "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
                   f"$s.Rate={int(CFG['voice'].get('tts_rate', 0))};"
@@ -239,9 +239,12 @@ class GladosSpeaker:
 
         logger.remove()  # it logs every sentence; keep the companion window readable
         v = CFG["voice"]
-        paths = [Path(hf_hub_download(self.REPO, f"{self.DIR}/{f}", local_dir=HERE / "models")) for f in self.FILES]
-        bert_models.load_model(Languages.EN, "microsoft/deberta-v3-large")
-        bert_models.load_tokenizer(Languages.EN, "microsoft/deberta-v3-large")
+        # pinned commits: a changed upstream repo can't swap in other files
+        paths = [Path(hf_hub_download(self.REPO, f"{self.DIR}/{f}", revision="09e708be473183ce10e4de1447f069e115fe87a0",
+                                      local_dir=HERE / "models")) for f in self.FILES]
+        bert = ("microsoft/deberta-v3-large", None, "64a8c8eab3e352a784c658aef62be1662607476f")
+        bert_models.load_model(Languages.EN, *bert)
+        bert_models.load_tokenizer(Languages.EN, *bert)
         self.model = TTSModel(config_path=paths[0], style_vec_path=paths[1], model_path=paths[2],
                               device=v.get("tts_device", "cuda"))
         self.style, self.lang = v.get("tts_style", "Neutral"), Languages.EN
