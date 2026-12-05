@@ -12,7 +12,7 @@ base_url = "http://localhost:11434/v1"   # Ollama on this PC. llama.cpp on anoth
 model = "gemma4:e4b"                     # for llama.cpp the name is ignored; for Claude: "claude-opus-5-5"
 api_key = ""                             # blank = none. For Claude, blank uses ANTHROPIC_API_KEY / `ant auth login`
 extra = { reasoning_effort = "none", keep_alive = -1 }  # sent with every request: no "thinking", and Ollama keeps the model loaded (reloading takes 5-20 s)
-adapt_beats = 3                          # after you speak, the AI rewrites her next 3 scripted lines; later ones are said word for word
+adapt_beats = 1                          # after you speak, her next 1 scripted line gets a short AI lead-in; the line itself is always word for word
 
 [voice]
 tts = "glados"              # "glados" (GLaDOS voice model) or "windows" (built-in Windows voice)
