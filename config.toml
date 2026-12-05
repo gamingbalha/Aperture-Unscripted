@@ -1,0 +1,27 @@
+# Portallm settings
+
+game_dir = 'C:\Program Files (x86)\Steam\steamapps\common\Portal 2'
+language = "English"                # language GLaDOS answers in. The GLaDOS voice only speaks English
+replace_characters = ["GLaDOS"]     # speaker names from the subtitles; add "Announcer" to also replace the announcer
+
+[llm]
+# backend = "openai"  -> any OpenAI-compatible server: Ollama, llama.cpp (llama-server), LM Studio, vLLM...
+# backend = "anthropic" -> Claude via the official SDK
+backend = "openai"
+base_url = "http://localhost:11434/v1"   # Ollama on this PC. llama.cpp on another PC: "http://<server-ip>:8080/v1"
+model = "gemma4:e4b"                     # for llama.cpp the name is ignored; for Claude: "claude-opus-5-5"
+api_key = ""                             # blank = none. For Claude, blank uses ANTHROPIC_API_KEY / `ant auth login`
+extra = { reasoning_effort = "none", keep_alive = -1 }  # sent with every request: no "thinking", and Ollama keeps the model loaded (reloading takes 5-20 s)
+adapt_beats = 3                          # after you speak, the AI rewrites her next 3 scripted lines; later ones are said word for word
+
+[voice]
+tts = "glados"              # "glados" (GLaDOS voice model) or "windows" (built-in Windows voice)
+tts_style = "Neutral"       # GLaDOS voice style: Neutral, Standard, Deep, Light, Standard_02
+tts_device = "cuda"         # "cpu" if your graphics card runs out of memory
+push_to_talk = "V"          # hold to talk: a letter, F1-F12, MOUSE4, MOUSE5, CAPSLOCK. Empty = typing only
+microphone = ""             # part of the mic name; empty = Windows default. List: python companion.py --mics
+whisper_model = "small.en"  # tiny.en / base.en / small.en / medium.en: bigger = better and slower
+whisper_language = "en"     # must be "en" for the *.en models; empty = auto-detect (then use "small", not "small.en")
+whisper_device = "cpu"      # "cuda" for an NVIDIA GPU (needs CUDA 12 + cuDNN installed)
+tts_voice = ""              # tts = "windows" only: a Windows voice name, e.g. "Microsoft Zira Desktop"
+tts_rate = 0                # tts = "windows" only: -10 .. 10

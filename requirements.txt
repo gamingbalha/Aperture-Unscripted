@@ -1,0 +1,9 @@
+﻿# Python 3.13. Install torch first: pip install torch --index-url https://download.pytorch.org/whl/cu128
+style-bert-vits2      # GLaDOS voice (needs $env:CMAKE_POLICY_VERSION_MINIMUM="3.5" to build on CMake 4)
+transformers<4.50     # style-bert-vits2 2.5 can't load its English tokenizer with transformers 5
+sentencepiece
+faster-whisper        # speech-to-text for push-to-talk
+sounddevice           # microphone and speaker
+numpy
+vpk                   # install.py packs the hook
+anthropic             # only needed for backend = "anthropic"
