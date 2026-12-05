@@ -8,6 +8,7 @@ An LLM replies in character with the story up to where you are now.
     python companion.py --mics     list microphones
     python companion.py --selftest offline checks against your Portal 2 install
 """
+import concurrent.futures
 import json
 import queue
 import re
@@ -23,6 +24,7 @@ HERE = Path(__file__).parent
 CFG = tomllib.loads((HERE / "config.toml").read_text(encoding="utf-8-sig"))  # Notepad may add a BOM
 GAME = Path(CFG["game_dir"])
 CHOREO = "scripts/vscripts/choreo"
+LEAD_IN_WAIT = 1.5  # seconds a game line waits for its AI lead-in before it is said without one
 
 # What GLaDOS knows at each chapter, from her side, with no hints of what comes later.
 # Chapter numbers match the game's own chapter starts (sp_transition_list.nut).
@@ -58,9 +60,9 @@ Where the story is right now (chapter {chapter}, map {map}):
 The conversation has two kinds of messages:
 - "Chell: ..." is the test subject talking to you. Chell is mute in the games, but here she can talk. React like GLaDOS would to a test subject suddenly talking back: 1 to 3 short sentences.
 - "(Wheatley says: ...)" and similar are other characters talking nearby. You hear them, but don't answer them unless a [GAME] line does.
-- "[GAME] ..." is not Chell. It is the line the game's script has you say right now: the story beat. Deliver that beat now, in your voice, roughly as long as the scripted line.
-  If nothing Chell said changes the mood, say it word for word. If the conversation does (she annoyed you, asked something, made a joke), keep the scripted sentences mostly as they are, adjust their wording and tone, and add at most one short sentence of reaction. Every fact, instruction, name, accusation and plot point in the scripted line must still be said.
-  Never skip or delay a beat, never comment on the cue itself, never answer it with a question to Chell.
+- "[GAME] ..." is not Chell. It is your scripted line from the game, and it is spoken word for word right after your reply: do NOT say it or rephrase it yourself.
+  Your reply is only what you say just before it: one short sentence that connects the conversation to the scripted line (answer or react to what Chell said, keep your mood). If Chell said something in the same turn, answer her in 1 to 2 short sentences instead.
+  If there is nothing to react to, reply with only: -
 
 Rules:
 - You only know what has happened up to this point. Never mention or hint at later events.
@@ -83,7 +85,7 @@ def load_lines() -> dict:
     the table's `char`, which is "glados" even on some Wheatley lines)."""
     subs = load_subtitles()
     lines = {}
-    start_re = re.compile(r'^SceneTable\["([^"]+)"\]\s*<-')
+    start_re = re.compile(r'^SceneTable\s*\[\s*"([^"]+)"\s*\]\s*<-')  # some files write SceneTable ["-200_01" ]
     vcd_re = re.compile(r'CreateSceneEntity\(\s*"scenes/npc/(\w+)/(?:[\w/]*/)?(\w+)\.vcd"')
     guard_re = re.compile(r'\bif\s*\(\s*curMapName\s*==\s*"(\w+)"')
     for name in ("glados_scenetable_include", "glados_scenetable_include_manual",
@@ -106,7 +108,7 @@ def load_lines() -> dict:
                 s = raw.strip()
                 code = "" if s.startswith("//") else s.split("//")[0]
                 if m := start_re.search(code):  # an entry may span several lines
-                    comment = prev[2:].strip() if prev.startswith("//") and "SceneTable[" not in prev else ""
+                    comment = prev[2:].strip() if prev.startswith("//") and "SceneTable" not in prev else ""
                     pending = (guard, m[1], comment)
                 if pending and (v := vcd_re.search(code)):
                     g, key, comment = pending
@@ -194,7 +196,13 @@ def ask_llm(system: str, history: list[dict]) -> str:
         req = urllib.request.Request(base + "/chat/completions", body,
                                      {"Content-Type": "application/json",
                                       "Authorization": f"Bearer {llm.get('api_key') or 'none'}"})
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        try:
+            resp = urllib.request.urlopen(req, timeout=120)
+        except urllib.error.HTTPError as e:  # Ollama's model process can crash (CUDA error); it restarts on the next request
+            if e.code < 500:
+                raise
+            resp = urllib.request.urlopen(req, timeout=120)
+        with resp:
             text = json.load(resp)["choices"][0]["message"]["content"] or ""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)  # reasoning models (qwen3, deepseek)
     text = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", text)  # stage directions like (sighs) or [pause]
@@ -248,34 +256,52 @@ class GladosSpeaker:
         self.model = TTSModel(config_path=paths[0], style_vec_path=paths[1], model_path=paths[2],
                               device=v.get("tts_device", "cuda"))
         self.style, self.lang = v.get("tts_style", "Neutral"), Languages.EN
-        self.q, self.playing = queue.Queue(), False
+        self.q, self.audio, self.pending, self.lock = queue.Queue(), queue.Queue(), 0, threading.Lock()
         sr, _ = self._speak("Testing.")  # warm-up: the first inference is slow
         # One stream for the whole session: sd.play() per line stops the previous line before
         # its last buffer has played, which cut off the ends.
         self.out = sd.OutputStream(samplerate=sr, channels=1, dtype="int16")
         self.out.start()
-        self.gap = __import__("numpy").zeros((int(sr * 0.35), 1), "int16")
+        np = __import__("numpy")
+        self.gap, self.breath = np.zeros((int(sr * 0.35), 1), "int16"), np.zeros((int(sr * 0.1), 1), "int16")
+        threading.Thread(target=guarded, args=(self._synth,), daemon=True).start()
         threading.Thread(target=guarded, args=(self._play,), daemon=True).start()
         print("GLaDOS voice ready.")
 
     def say(self, text: str, lag: float | None = None):
         print(f"  GLaDOS{f' (+{lag:.1f}s)' if lag is not None else ''}: {text}")
+        with self.lock:
+            self.pending += 1  # lines not yet fully played
         self.q.put(text)
 
     def busy(self) -> bool:
-        return self.playing or not self.q.empty()
+        return self.pending > 0
 
     def _speak(self, text: str):
         return self.model.infer(text=text, language=self.lang, style=self.style)
 
-    def _play(self):
-        while True:  # whole reply at once: better intonation, and the GPU needs <1 s per reply
+    def _synth(self):
+        """Sentence by sentence, ahead of playback: the first sentence plays while the rest
+        (and the next line) are still being made, so a long line or a busy GPU adds less delay."""
+        while True:
             text = self.q.get()
-            self.playing = True
-            _, audio = self._speak(text)
-            self.out.write(audio.reshape(-1, 1))  # blocks until queued, so lines never overlap
-            self.out.write(self.gap)
-            self.playing = not self.q.empty()
+            sents = [s.strip() for s in re.findall(r"[^.!?]+[.!?]*", text) if s.strip()] or [text]
+            for i, s in enumerate(sents):
+                t = time.time()
+                _, audio = self._speak(s)
+                if time.time() - t > 1.5:
+                    print(f"  [voice took {time.time() - t:.1f}s for {len(s.split())} words: GPU busy?]")
+                last = i == len(sents) - 1
+                self.audio.put((audio.reshape(-1, 1), self.gap if last else self.breath, last))
+
+    def _play(self):
+        while True:
+            audio, pause, last = self.audio.get()
+            self.out.write(audio)  # blocks until queued, so lines never overlap
+            self.out.write(pause)
+            if last:
+                with self.lock:
+                    self.pending -= 1
 
 
 def make_speaker():
@@ -349,6 +375,13 @@ def watch_log(events: queue.Queue):
     path = GAME / "portal2" / "console.log"
     pos = path.stat().st_size if path.exists() else 0
     pat = re.compile(r"\[PORTALLM\] LINE (\S+) (\S+) (\S+)(?: ([\d.]+))?")
+    hook = re.compile(r"\[PORTALLM\] (?:HOOK|LINE) (\S+)")
+    if pos:  # started mid-game: pick up the map already loaded
+        with path.open("rb") as f:
+            f.seek(max(0, pos - 1_000_000))
+            maps = hook.findall(f.read().decode("utf-8", errors="replace"))
+        if maps:
+            events.put(("map", maps[-1]))
     best, last_gt = None, 0.0  # smallest (arrival - game time) seen: the log's delay is the excess
     while True:
         time.sleep(0.1)
@@ -363,7 +396,11 @@ def watch_log(events: queue.Queue):
             f.seek(pos)
             chunk = f.read()
         pos += len(chunk)
-        for m in pat.finditer(chunk.decode("utf-8", errors="replace")):
+        text = chunk.decode("utf-8", errors="replace")
+        for m in re.finditer(r"\[PORTALLM\] HOOK (\S+)", text):  # map loaded, before any line
+            events.put(("map", m[1]))
+            best, last_gt = None, 0.0  # game time starts over on the new map
+        for m in pat.finditer(text):
             fired = time.time()
             if m[4]:  # estimate when the line really started, so the shown delay is end to end
                 gt = float(m[4])
@@ -401,6 +438,7 @@ def run():
         threading.Thread(target=guarded, args=(push_to_talk, events), daemon=True).start()
 
     history, current_map, quiet = [], "", 99  # quiet: nobody has spoken yet
+    llm_pool = concurrent.futures.ThreadPoolExecutor(1)
     print("Waiting for GLaDOS... (type here to talk to her)")
     while True:
         # Take everything that piled up while the last reply was generated: lines the game
@@ -410,7 +448,9 @@ def run():
             batch.append(events.get_nowait())
         cues, said = [], []
         for ev in batch:
-            if ev[0] == "line":
+            if ev[0] == "map":
+                current_map = ev[1]
+            elif ev[0] == "line":
                 current_map = ev[1]
                 line = lookup(lines, current_map, ev[3])
                 if line.get("text") and line["speaker"].lower() in voices:
@@ -435,19 +475,27 @@ def run():
         # is said word for word with no LLM call: exact canon and no delay. The same when she is
         # still talking: adapting would only make her fall further behind the game.
         quiet = 0 if said else quiet + 1
-        if cues and not said and (quiet > CFG["llm"].get("adapt_beats", 3) or speaker.busy()):
+        if cues and not said and (quiet > CFG["llm"].get("adapt_beats", 1) or speaker.busy()):
             speaker.say(" ".join(cues), lag())
             history += turn + [{"role": "assistant", "content": " ".join(cues)}]
             continue
         system = SYSTEM.format(chapter=chapter, map=current_map or "unknown",
                                situation=sit or "You are speaking to the test subject.",
                                language=CFG.get("language", "English"))
-        try:
-            reply = ask_llm(system, (history + turn)[-40:])
+        if len(history) > 30:  # trim in chunks, not a sliding window: an unchanged start lets the server reuse its prompt cache
+            history = history[-12:]
+        job = llm_pool.submit(ask_llm, system, history + turn)
+        try:  # a lead-in may not hold up the game's line for long; a direct answer may take its time
+            reply = job.result(timeout=LEAD_IN_WAIT if cues else None)
+        except TimeoutError:
+            print(f"  [lead-in took over {LEAD_IN_WAIT}s, skipped]")
+            reply = ""
         except Exception as e:  # network/model errors must not kill the companion mid-game
             print(f"  [LLM error: {e}]")
-            reply = " ".join(cues)  # the story still has to go on
+            reply = ""  # the story still has to go on
         reply = strip_echo(reply, said)
+        if cues:  # the model only writes a lead-in; the scripted line itself stays word for word
+            reply = join_lead_in(reply, " ".join(cues))
         if reply:
             speaker.say(reply, lag())
             history += turn + [{"role": "assistant", "content": reply}]
@@ -468,6 +516,20 @@ def strip_echo(reply: str, said: list[str]) -> str:
     return reply
 
 
+def join_lead_in(lead: str, line: str) -> str:
+    """Lead-in + the scripted line. Small models often say the line anyway: cut the lead-in
+    where the line starts, and keep it to two sentences."""
+    norm = lambda t: " ".join(re.sub(r"[^\w\s]", " ", t).lower().split())
+    head = norm(" ".join(line.split()[:4]))
+    sents = re.findall(r"[^.!?]+[.!?]*", lead)
+    kept = []
+    for i, s in enumerate(sents[:2]):
+        if norm(" ".join(sents[i:])).startswith(head) or norm(s) in ("", "-"):
+            break
+        kept.append(s.strip())
+    return " ".join(kept + [line]).strip()
+
+
 def selftest():
     lines, order = load_lines(), load_map_order()
     g = lookup(lines, "sp_a1_intro3", "PreHub01Chamber01GrillSpeech01")
@@ -485,6 +547,10 @@ def selftest():
     assert strip_echo("But I don't want to test. Did you hear that?", ["But I don't want to test."]) == "Did you hear that?"
     assert strip_echo("Why would I? Go away.", ["Can you help me?"]) == "Why would I? Go away."
     assert strip_echo("How many? All of them.", ["How many tests?"]) == "All of them."
+    assert join_lead_in("-", "Oh. No. I fizzled that one too.") == "Oh. No. I fizzled that one too."
+    assert join_lead_in("Wow, rude. Oh. No. I fizzled that one too.", "Oh. No. I fizzled that one too.") == "Wow, rude. Oh. No. I fizzled that one too."
+    assert join_lead_in("Fine.", "Go ahead and grab another one.") == "Fine. Go ahead and grab another one."
+    assert lookup(lines, "sp_a2_pit_flings", "-204_01")["text"].startswith("Oh well. We have warehouses")
     print(f"selftest ok: {len(lines)} lines ({len(gl)} GLaDOS, {sum(1 for v in gl if not v['text'])} without text), {len(order)} maps")
 
 

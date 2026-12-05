@@ -13,12 +13,12 @@ the chapter you're in.
   Scenes still play as normal, so doors, elevators and map events keep their timing. Only the GLaDOS
   voice mixer is set to 0, and each line is printed to the game console (`portal2/console.log`).
 - **Companion (`companion.py`):** reads that log and looks up each line in the game's own subtitles.
-  - GLaDOS's lines go to the LLM as "[GAME]" cues, together with your conversation, so her
-    scripted lines fit what you said. If you haven't spoken for a few beats (`adapt_beats`),
-    she says the original line word for word, instantly.
+  - GLaDOS's lines are always said word for word. Right after you speak, the LLM sees her next
+    line as a "[GAME]" cue together with your conversation and adds a short lead-in that answers you,
+    so the line fits what you said (`adapt_beats` sets for how many lines). Otherwise she says it instantly.
   - Lines that fire while she's still talking are merged, so none get cut off.
   - Wheatley's lines are added as context she hears.
-  - Push-to-talk is transcribed with Whisper, primed with Portal words, so "GLaDOS" isn't heard as "glitters".
+  - Push-to-talk is transcribed with Whisper, with "GLaDOS" as a hotword, so "GLaDOS" isn't heard as "glitters".
   - Speech uses the [GLaDOS TTS](https://huggingface.co/WarriorMama777/GLaDOS_TTS) model
     (Style-Bert-VITS2, NeutralStyle), downloaded on first start.
 
