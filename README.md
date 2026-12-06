@@ -17,6 +17,9 @@ the chapter you're in.
     line as a "[GAME]" cue together with your conversation and adds a short lead-in that answers you,
     so the line fits what you said (`adapt_beats` sets for how many lines). Otherwise she says it instantly.
   - Lines that fire while she's still talking are merged, so none get cut off.
+  - Her scripted lines are voiced ahead of time in the background, whenever she isn't talking
+    (the current map first), and kept in `models/voice_cache/`, so they play the moment the game
+    triggers them. The first full run takes a few minutes; after that it's instant.
   - Wheatley's lines are added as context she hears.
   - Push-to-talk is transcribed with Whisper, with "GLaDOS" as a hotword, so "GLaDOS" isn't heard as "glitters".
   - Speech uses the [GLaDOS TTS](https://huggingface.co/WarriorMama777/GLaDOS_TTS) model
@@ -56,8 +59,14 @@ Also check `[voice]`: set `microphone` if your Windows default is a virtual devi
 
 ## Play
 
-1. Once: in Steam, right-click Portal 2 → Properties → Launch options: `-condebug`.
-   That makes the game write the console log the companion reads.
+1. Once: in Steam, right-click Portal 2 → Properties → Launch options:
+   `-condebug -netconport 2121 -netconpassword <a word of your choice>`, and put the same word in
+   `netcon_password` in `config.toml`. `-condebug` makes the game write the console log the companion
+   reads. The other two let the companion draw the subtitles: one caption box with what GLaDOS
+   really says, what you said, and the other characters. It turns the game's own captions off
+   (`closecaption 0`) so nothing shows twice; type `closecaption 1` in the game console to get them back.
+   With `debug = true` under `[subtitles]` her lines are marked `[AI]` (written by the model) and `[GAME]` (scripted).
+   The password matters: the console port can be reached from your local network.
 2. Start the companion: `.\.venv313\Scripts\python companion.py`
 3. Start Portal 2 and play the campaign.
 4. Hold **V** (configurable) to talk to GLaDOS, or type in the companion window.
