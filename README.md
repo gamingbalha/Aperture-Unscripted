@@ -31,11 +31,11 @@ Needs Python 3.13 (the voice model's libraries don't support 3.14 yet), Ollama, 
 for the voice and the LLM. Without one, set `tts_device = "cpu"`, which is slower.
 
 ```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu128
+py -3.13 -m venv .venv313
+.\.venv313\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu128
 $env:CMAKE_POLICY_VERSION_MINIMUM = "3.5"     # a dependency doesn't build with CMake 4 otherwise
-.\.venv\Scripts\pip install -r requirements.txt
-.\.venv\Scripts\python install.py              # add --game "D:\...\Portal 2" if it's elsewhere
+.\.venv313\Scripts\pip install -r requirements.txt
+.\.venv313\Scripts\python install.py              # add --game "D:\...\Portal 2" if it's elsewhere
 ollama pull gemma4:e4b
 ```
 
@@ -58,11 +58,11 @@ Also check `[voice]`: set `microphone` if your Windows default is a virtual devi
 
 1. Once: in Steam, right-click Portal 2 → Properties → Launch options: `-condebug`.
    That makes the game write the console log the companion reads.
-2. Start the companion: `.\.venv\Scripts\python companion.py`
+2. Start the companion: `.\.venv313\Scripts\python companion.py`
 3. Start Portal 2 and play the campaign.
 4. Hold **V** (configurable) to talk to GLaDOS, or type in the companion window.
 
-Uninstall: `.\.venv\Scripts\python install.py --uninstall`
+Uninstall: `.\.venv313\Scripts\python install.py --uninstall`
 
 ## Limits
 
