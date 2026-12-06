@@ -24,3 +24,27 @@ function printldebug(arg)
 	}
 }
 printl("[PORTALLM] HOOK " + curMapName)
+
+// One caption box for everyone (the game's own captions are switched off by the companion).
+// The companion calls this over the remote console: script ::PortallmText("rows", y, holdtime)
+::PortallmText <- function(msg, y, hold)
+{
+	local t = Entities.FindByName(null, "portallm_text")
+	if (!t)
+	{
+		t = Entities.CreateByClassname("game_text")
+		t.__KeyValueFromString("targetname", "portallm_text")
+	}
+	t.__KeyValueFromString("message", msg)
+	t.__KeyValueFromString("x", "-1")  // centered
+	t.__KeyValueFromString("y", y.tostring())
+	t.__KeyValueFromString("color", "235 235 235")
+	// the channel picks the font (tested at 2560x1440): 2 is small and thin; 0, 1, 4, 5 are bold
+	// and cut off past ~53 characters a row; 3 is huge
+	t.__KeyValueFromString("channel", "2")
+	t.__KeyValueFromString("holdtime", hold.tostring())
+	t.__KeyValueFromString("fadein", "0")  // redrawn on every new line: no flicker
+	t.__KeyValueFromString("fadeout", "0.3")
+	t.__KeyValueFromInt("spawnflags", 1)  // all players
+	EntFireByHandle(t, "Display", "", 0, null, null)
+}

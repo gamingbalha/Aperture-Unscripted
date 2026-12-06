@@ -14,6 +14,15 @@ api_key = ""                             # blank = none. For Claude, blank uses 
 extra = { reasoning_effort = "none", keep_alive = -1 }  # sent with every request: no "thinking", and Ollama keeps the model loaded (reloading takes 5-20 s)
 adapt_beats = 1                          # after you speak, her next 1 scripted line gets a short AI lead-in; the line itself is always word for word
 
+[subtitles]
+# One in-game caption box for GLaDOS, you and the other characters; the game's own captions get
+# switched off (closecaption 0). Needs the launch options
+# -netconport 2121 -netconpassword <a word of your choice> (see README).
+enabled = true
+debug = false               # true: her lines are marked [AI] (written by the model) and [GAME] (scripted)
+netcon_port = 2121
+netcon_password = ""        # the same word as after -netconpassword
+
 [voice]
 tts = "glados"              # "glados" (GLaDOS voice model) or "windows" (built-in Windows voice)
 tts_style = "Neutral"       # GLaDOS voice style: Neutral, Standard, Deep, Light, Standard_02

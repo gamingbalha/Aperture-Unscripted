@@ -9,11 +9,14 @@ An LLM replies in character with the story up to where you are now.
     python companion.py --selftest offline checks against your Portal 2 install
 """
 import concurrent.futures
+import hashlib
 import json
 import queue
 import re
+import socket
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import tomllib
@@ -222,13 +225,24 @@ class Speaker:
         self.p = subprocess.Popen(["powershell", "-NoProfile", "-Command", script],
                                   stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
 
-    def say(self, text: str, lag: float | None = None):
+    def say(self, text: str, lag: float | None = None, caption: str = ""):
         print(f"  GLaDOS{f' (+{lag:.1f}s)' if lag is not None else ''}: {text}")
+        if caption:
+            self.subtitle(caption)
         self.p.stdin.write((" ".join(text.split()) + "\n").encode("utf-8"))
         self.p.stdin.flush()
 
     def busy(self) -> bool:
         return False  # can't tell; SAPI queues lines itself
+
+    def prerender(self, texts: list[str]):
+        pass  # SAPI is instant
+
+    subtitle = staticmethod(lambda text: None)  # set by run()
+
+
+def sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.findall(r"[^.!?]+[.!?]*", text) if s.strip()] or [text]
 
 
 class GladosSpeaker:
@@ -257,6 +271,8 @@ class GladosSpeaker:
                               device=v.get("tts_device", "cuda"))
         self.style, self.lang = v.get("tts_style", "Neutral"), Languages.EN
         self.q, self.audio, self.pending, self.lock = queue.Queue(), queue.Queue(), 0, threading.Lock()
+        self.todo, self.cache = [], HERE / "models" / "voice_cache"
+        self.cache.mkdir(parents=True, exist_ok=True)
         sr, _ = self._speak("Testing.")  # warm-up: the first inference is slow
         # One stream for the whole session: sd.play() per line stops the previous line before
         # its last buffer has played, which cut off the ends.
@@ -268,35 +284,63 @@ class GladosSpeaker:
         threading.Thread(target=guarded, args=(self._play,), daemon=True).start()
         print("GLaDOS voice ready.")
 
-    def say(self, text: str, lag: float | None = None):
+    subtitle = staticmethod(lambda text: None)  # set by run()
+
+    def say(self, text: str, lag: float | None = None, caption: str = ""):
         print(f"  GLaDOS{f' (+{lag:.1f}s)' if lag is not None else ''}: {text}")
         with self.lock:
             self.pending += 1  # lines not yet fully played
-        self.q.put(text)
+        self.q.put((text, caption))
 
     def busy(self) -> bool:
         return self.pending > 0
 
+    def prerender(self, texts: list[str]):
+        """Scripted lines never change, so their audio is made once, in the background, and kept
+        on disk: when the game plays one she speaks at once. First texts are done first."""
+        self.todo = [s for t in texts for s in sentences(t)]
+
     def _speak(self, text: str):
         return self.model.infer(text=text, language=self.lang, style=self.style)
 
+    def _voice(self, s: str):
+        """Audio for one sentence, from the cache if it was made before."""
+        import numpy as np
+        f = self.cache / (hashlib.sha1(f"{self.style}|{s}".encode()).hexdigest()[:20] + ".npy")
+        if f.exists():
+            return np.load(f)
+        _, audio = self._speak(s)
+        audio = audio.reshape(-1, 1)
+        np.save(f, audio)
+        return audio
+
     def _synth(self):
         """Sentence by sentence, ahead of playback: the first sentence plays while the rest
-        (and the next line) are still being made, so a long line or a busy GPU adds less delay."""
+        (and the next line) are still being made, so a long line or a busy GPU adds less delay.
+        With nothing to say, it renders scripted lines ahead (one sentence at a time, so a live
+        line waits at most for one)."""
         while True:
-            text = self.q.get()
-            sents = [s.strip() for s in re.findall(r"[^.!?]+[.!?]*", text) if s.strip()] or [text]
+            try:
+                text = self.q.get(timeout=0.2)
+            except queue.Empty:
+                if self.todo:
+                    self._voice(self.todo.pop(0))
+                continue
+            text, caption = text
+            sents = sentences(text)
             for i, s in enumerate(sents):
                 t = time.time()
-                _, audio = self._speak(s)
+                audio = self._voice(s)
                 if time.time() - t > 1.5:
                     print(f"  [voice took {time.time() - t:.1f}s for {len(s.split())} words: GPU busy?]")
                 last = i == len(sents) - 1
-                self.audio.put((audio.reshape(-1, 1), self.gap if last else self.breath, last))
+                self.audio.put((audio, self.gap if last else self.breath, last, caption if i == 0 else ""))
 
     def _play(self):
         while True:
-            audio, pause, last = self.audio.get()
+            audio, pause, last, caption = self.audio.get()
+            if caption:  # shown when she starts saying it, not when it was queued
+                self.subtitle(caption)
             self.out.write(audio)  # blocks until queued, so lines never overlap
             self.out.write(pause)
             if last:
@@ -366,6 +410,103 @@ def find_mic(name: str):
         if d["max_input_channels"] > 0 and name.lower() in d["name"].lower():
             return i
     raise SystemExit(f"No microphone matching {name!r}. Run: python companion.py --mics")
+
+
+# ---------------------------------------------------------------- subtitles
+class GameConsole:
+    """Sends commands into Portal 2 over its remote console (launch option -netconport).
+    From its own thread: with the game closed a connect takes ~2 s, which must not hold up her voice."""
+
+    def __init__(self, port: int, password: str, on_connect: tuple[str, ...] = ()):
+        self.port, self.password, self.sock, self.warned, self.q = port, password, None, False, queue.Queue()
+        self.on_connect = on_connect  # sent again after each game restart
+        threading.Thread(target=guarded, args=(self._run,), daemon=True).start()
+
+    def send(self, cmd: str):
+        self.q.put(cmd)
+
+    def _run(self):
+        while True:
+            self._send(self.q.get())
+
+    def _send(self, cmd: str):
+        for _ in range(2):  # a game restart drops the connection: reconnect once
+            try:
+                if not self.sock:
+                    self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+                    threading.Thread(target=self._drain, args=(self.sock,), daemon=True).start()
+                    if self.password:
+                        self.sock.sendall(f"PASS {self.password}\n".encode())
+                    for c in self.on_connect:
+                        self.sock.sendall((c + "\n").encode())
+                self.sock.sendall((cmd + "\n").encode("utf-8"))
+                self.warned = False
+                return
+            except OSError as e:
+                self.sock, err = None, e
+        if not self.warned:
+            print(f"  [no subtitles: can't reach the game console on port {self.port} ({err}). "
+                  f"Launch option -netconport {self.port} set?]")
+            self.warned = True
+
+    @staticmethod
+    def _drain(sock):
+        """The console streams all game output back; read it so the game never waits on us."""
+        while True:
+            try:
+                if not sock.recv(65536):
+                    return
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+
+
+class Subtitles:
+    """One caption box for everyone (GLaDOS, the player, Wheatley...), like the game's own: newest
+    at the bottom, each line gone after its time. The game's captions are switched off, so nothing
+    shows twice or in two fonts."""
+
+    def __init__(self, console: "GameConsole"):
+        self.console, self.shown, self.lock = console, [], threading.Lock()
+        threading.Thread(target=guarded, args=(self._expire,), daemon=True).start()
+
+    def add(self, text: str):
+        text = " ".join(text.replace("\\", "").replace('"', "'").replace(";", ",").split())[:300]
+        with self.lock:
+            self.shown.append((time.time() + 1.5 + 0.4 * len(text.split()), text))
+            self.console.send(subtitle_cmd(self.shown, time.time()))
+
+    def _expire(self):
+        while True:
+            time.sleep(0.25)
+            with self.lock:
+                now = time.time()
+                if any(end <= now for end, _ in self.shown):
+                    self.shown = [e for e in self.shown if e[0] > now]
+                    self.console.send(subtitle_cmd(self.shown, now))
+
+
+def subtitle_cmd(shown: list[tuple[float, str]], now: float) -> str:
+    """Console command drawing the caption box: the newest lines that fit in 6 rows, bottom-aligned.
+    game_text doesn't wrap by itself; its small font (channel 2) fits ~60 characters a row.
+    Text must already be free of quotes, backslashes and semicolons (they'd end the command)."""
+    rows = []
+    for _, text in reversed(shown):
+        wrapped = textwrap.wrap(text, 60)
+        if rows and len(rows) + len(wrapped) > 6:
+            break
+        rows = wrapped + rows
+    hold = max((end for end, _ in shown), default=now) - now
+    return f'script ::PortallmText("{"\\n".join(rows)}", {0.92 - 0.04 * len(rows):.2f}, {max(hold, 0.1):.1f})'
+
+
+def caption(ai: str, game: str, debug: bool) -> str:
+    """Her caption: everything she says; in debug mode marked by where it came from."""
+    if not debug:
+        return "GLaDOS: " + " ".join(p for p in (ai, game) if p)
+    parts = [f"[AI] {ai}" if ai else "", f"[GAME] {game}" if game else ""]
+    return "GLaDOS: " + " ".join(p for p in parts if p)
 
 
 # ---------------------------------------------------------------- game log
@@ -439,6 +580,14 @@ def run():
     print(f"Loaded {len(lines)} scene lines, {len(order)} maps. Backend: {CFG['llm']['backend']} / {CFG['llm']['model']}")
     voices = {v.lower() for v in CFG.get("replace_characters", ["GLaDOS"])}
     speaker, events = make_speaker(), queue.Queue()
+    sub = CFG.get("subtitles", {})
+    debug = sub.get("debug", False)
+    show = lambda text: None  # noqa: E731
+    if sub.get("enabled", True):
+        subs = Subtitles(GameConsole(sub.get("netcon_port", 2121), sub.get("netcon_password", ""), ("closecaption 0",)))
+        show = speaker.subtitle = subs.add
+    glados_lines = {k: l["text"] for k, l in lines.items() if l.get("text") and l["speaker"].lower() in voices}
+    speaker.prerender(list(glados_lines.values()))
     threading.Thread(target=watch_log, args=(events,), daemon=True).start()
     threading.Thread(target=read_typed, args=(events,), daemon=True).start()
     if CFG["voice"].get("push_to_talk"):
@@ -457,17 +606,20 @@ def run():
         cues, said = [], []
         for ev in batch:
             if ev[0] == "map":
-                current_map = ev[1]
+                current_map = ev[1]  # this map's own lines first, then the rest
+                speaker.prerender([t for (g, _), t in glados_lines.items() if g == current_map] + list(glados_lines.values()))
             elif ev[0] == "line":
                 current_map = ev[1]
                 line = lookup(lines, current_map, ev[3])
                 if line.get("text") and line["speaker"].lower() in voices:
                     cues.append(line["text"])
                 elif line.get("text"):  # others (Wheatley...): context only, no reply
+                    show(f"{line['speaker']}: {line['text']}" if line["speaker"] else line["text"])
                     history.append({"role": "user", "content": f"({line['speaker']} says: {line['text']})"})
             else:
                 said.append(ev[1])
                 print(f"  You: {ev[1]}")
+                show(f"You: {ev[1]}")
         chapter, sit = situation(current_map, order)
         if said and not cues and (not current_map or sit is None):
             print("  (GLaDOS isn't here to hear you right now.)")
@@ -484,7 +636,7 @@ def run():
         # still talking: adapting would only make her fall further behind the game.
         quiet = 0 if said else quiet + 1
         if cues and not said and (quiet > CFG["llm"].get("adapt_beats", 1) or speaker.busy()):
-            speaker.say(" ".join(cues), lag())
+            speaker.say(" ".join(cues), lag(), caption("", " ".join(cues), debug))
             history += turn + [{"role": "assistant", "content": " ".join(cues)}]
             continue
         system = SYSTEM.format(chapter=chapter, map=current_map or "unknown",
@@ -502,10 +654,11 @@ def run():
             print(f"  [LLM error: {e}]")
             reply = ""  # the story still has to go on
         reply = strip_echo(reply, said)
+        line = " ".join(cues)
         if cues:  # the model only writes a lead-in; the scripted line itself stays word for word
-            reply = join_lead_in(reply, " ".join(cues))
+            reply = join_lead_in(reply, line)
         if reply:
-            speaker.say(reply, lag())
+            speaker.say(reply, lag(), caption(reply.removesuffix(line).strip(), line, debug))
             history += turn + [{"role": "assistant", "content": reply}]
 
 
@@ -559,6 +712,13 @@ def selftest():
     assert join_lead_in("Wow, rude. Oh. No. I fizzled that one too.", "Oh. No. I fizzled that one too.") == "Wow, rude. Oh. No. I fizzled that one too."
     assert join_lead_in("Fine.", "Go ahead and grab another one.") == "Fine. Go ahead and grab another one."
     assert lookup(lines, "sp_a2_pit_flings", "-204_01")["text"].startswith("Oh well. We have warehouses")
+    assert subtitle_cmd([(13.0, "You: hi")], 10.0) == 'script ::PortallmText("You: hi", 0.88, 3.0)'
+    cmd = subtitle_cmd([(20.0, "first " * 30), (11.0, "old " * 40), (12.0, "Wheatley: new")], 10.0)  # 3+3+1 rows > 6
+    assert "first" not in cmd and cmd.count("\\n") == 3 and cmd.endswith("Wheatley: new\", 0.76, 10.0)"), cmd
+    assert subtitle_cmd([(20.0, "old " * 20), (12.0, "new")], 10.0).count("\\n") == 2  # 2 rows + 1
+    assert subtitle_cmd([], 10.0) == 'script ::PortallmText("", 0.92, 0.1)'  # clears the box
+    assert caption("", "Line.", False) == "GLaDOS: Line." and caption("Hi.", "Line.", False) == "GLaDOS: Hi. Line."
+    assert caption("Hi.", "Line.", True) == "GLaDOS: [AI] Hi. [GAME] Line."
     print(f"selftest ok: {len(lines)} lines ({len(gl)} GLaDOS, {sum(1 for v in gl if not v['text'])} without text), {len(order)} maps")
 
 
