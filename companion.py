@@ -412,6 +412,13 @@ def watch_log(events: queue.Queue):
             events.put(("line", m[1], m[2], m[3], fired))
 
 
+def check_llm():
+    try:
+        ask_llm("Reply with OK.", [{"role": "user", "content": "OK?"}])
+    except Exception as e:
+        print(f"  [LLM not reachable ({e}). Is Ollama running? Start it, she'll answer once it's up.]")
+
+
 def guarded(fn, *args):
     """Background threads die silently otherwise; say so, typing still works."""
     try:
@@ -439,6 +446,7 @@ def run():
 
     history, current_map, quiet = [], "", 99  # quiet: nobody has spoken yet
     llm_pool = concurrent.futures.ThreadPoolExecutor(1)
+    llm_pool.submit(check_llm)  # loads the model now, not on the first thing you say
     print("Waiting for GLaDOS... (type here to talk to her)")
     while True:
         # Take everything that piled up while the last reply was generated: lines the game
